@@ -15,7 +15,7 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import aiohttp
 import numpy as np
@@ -44,7 +44,7 @@ from keystone.stt import (
     mel_filters,
     parse_openai_segments,
 )
-from keystone.worker import WorkerService
+from keystone.worker import WorkerService, _QueuedJob
 
 FFMPEG = shutil.which("ffmpeg")
 needs_ffmpeg = pytest.mark.skipif(FFMPEG is None, reason="ffmpeg is required")
@@ -1332,6 +1332,82 @@ async def _run_one_job(worker: WorkerService, body: dict) -> None:
         loop_task.cancel()
         await asyncio.gather(loop_task, return_exceptions=True)
         await worker._session.close()
+
+
+@pytest.fixture
+def speech_job(tmp_path, monkeypatch):
+    cfg = _stt_config(tmp_path)
+    cfg.notifier.mqtt_host = "192.0.2.30"
+    cfg.notifier.mqtt_topic_prefix = "home/"
+    cfg.notifier.mqtt_transcript = True
+    cfg.notifier.webhook_url = "http://192.0.2.20/hook"
+    fake = _FakeTranscriber([SttSegment(0, 500, "Hello"), SttSegment(500, 1000, "a" * 500)])
+    worker = _worker(cfg, fake)
+    worker.camera_name_lookup = lambda _: "Front Door"
+    worker._fetch_media = AsyncMock(return_value=(b"audio", {}))
+    worker._post_json_callback = AsyncMock()
+    worker.notifier._send_webhook = AsyncMock()
+    monkeypatch.setattr("keystone.worker.extract_audio", AsyncMock(return_value=np.zeros(16_000)))
+    body = _MockProtectMedia(b"").stt_body()
+    job = _QueuedJob(0, 0, "speechToText", body, body["resUrl"], 0, 0)
+    return worker, job
+
+
+@pytest.mark.parametrize("broker_error", [False, True])
+async def test_mqtt_transcript_after_protect_and_activity(speech_job, mqtt_client, broker_error, caplog):
+    worker, job = speech_job
+    transcript = "Hello " + "a" * 494
+    at_publish = []
+
+    async def publish(*args, **kwargs):
+        at_publish.append((worker._post_json_callback.await_count, worker.recent_activity[0]["transcript"]))
+        if broker_error:
+            raise OSError("broker unavailable")
+
+    mqtt_client.publish.side_effect = publish
+    await worker._run_speech_to_text(job)
+
+    assert at_publish == [(1, transcript)]
+    mqtt_client.publish.assert_awaited_once()
+    topic, payload = mqtt_client.publish.await_args.args
+    assert topic == "home/events/cam-1/transcript"
+    assert mqtt_client.publish.await_args.kwargs == {"retain": False}
+    assert json.loads(payload) == {
+        "source": "keystone",
+        "timestamp": worker.recent_events[0]["timestamp"],
+        "cameraId": "cam-1",
+        "cameraName": "Front Door",
+        "eventId": "evt-1",
+        "transcript": transcript,
+    }
+    worker.notifier._send_webhook.assert_not_awaited()
+    if broker_error:
+        assert "MQTT notification failed: broker unavailable" in caplog.text
+
+
+@pytest.mark.parametrize("reason", ["disabled", "no_broker", "empty", "excluded", "failure"])
+async def test_mqtt_transcript_skips_ineligible_jobs(speech_job, mqtt_client, reason):
+    worker, job = speech_job
+    if reason == "disabled":
+        worker.config.notifier.mqtt_transcript = False
+        worker.config.notifier.mqtt_snapshot = True
+    elif reason == "no_broker":
+        worker.config.notifier.mqtt_host = ""
+    elif reason == "empty":
+        worker.stt.segments = [SttSegment(0, 500, "   ")]
+    elif reason == "excluded":
+        worker.config.stt.allowed_cameras = ["cam-2"]
+    elif reason == "failure":
+        worker.stt.exc = RuntimeError("transcription failed")
+
+    if reason == "failure":
+        with pytest.raises(RuntimeError, match="posted empty transcript"):
+            await worker._run_speech_to_text(job)
+    else:
+        await worker._run_speech_to_text(job)
+    worker._post_json_callback.assert_awaited_once()
+    mqtt_client.publish.assert_not_awaited()
+    worker.notifier._send_webhook.assert_not_awaited()
 
 
 @needs_ffmpeg

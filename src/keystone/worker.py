@@ -4181,6 +4181,13 @@ class WorkerService:
             },
             worker_event=True,
         )
+        await self.notifier.notify_transcript(
+            camera_id=camera_id,
+            camera_name=cam_name,
+            event_id=event_id,
+            timestamp_ms=now_ms,
+            transcript=transcript,
+        )
 
     async def _classify_animal(self, vector: list[float]) -> WildlifeResult | None:
         try:

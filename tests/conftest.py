@@ -1,6 +1,17 @@
 import asyncio
+import sys
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
+
+
+@pytest.fixture
+def mqtt_client(monkeypatch):
+    client = AsyncMock()
+    client.__aenter__.return_value = client
+    monkeypatch.setitem(sys.modules, "aiomqtt", SimpleNamespace(Client=Mock(return_value=client)))
+    return client
 
 
 @pytest.fixture
