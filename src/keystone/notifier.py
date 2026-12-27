@@ -146,8 +146,8 @@ class EventNotifier:
         except ImportError:
             LOG.warning("MQTT configured but aiomqtt is not installed (`pip install -e \".[mqtt]\"`)")
             return
-        topic = f"{self.config.mqtt_topic_prefix.rstrip('/')}/events/{camera_id}"
         try:
+            topic = f"{self.config.mqtt_topic_prefix.rstrip('/')}/events/{camera_id}"
             async with aiomqtt.Client(
                 hostname=self.config.mqtt_host,
                 port=self.config.mqtt_port,

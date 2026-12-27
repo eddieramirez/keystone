@@ -16,6 +16,7 @@ from keystone.config import Config
 from keystone.face import Identity
 from keystone.history import HistoryStore
 from keystone.history_query import HistoryQuery, query_history
+from keystone.notifier import EventNotifier
 from keystone.ram_tags import RamTagVocabulary
 from keystone.vlm import VisionResult
 from keystone.wildlife import WildlifeResult
@@ -74,7 +75,8 @@ def worker(tmp_path, request):
 async def execute(worker, command, payload):
     await worker.submit({"command": command, "payload": payload})
     job = worker._queue.get_nowait()
-    await worker._execute(job)
+    if notify := await worker._execute(job):
+        await notify()
 
 
 @pytest.mark.parametrize("video", [True, False])
@@ -1781,17 +1783,6 @@ async def test_non_clip_indexing_embeds_untyped_metadata_classes(worker):
     worker.embedder.embed_text.assert_awaited_once_with("vehicle")
 
 
-@pytest.fixture
-async def worker_clock(monkeypatch):
-    # Advance admission and asyncio's timeout clock together, keeping real I/O responsive.
-    loop = asyncio.get_running_loop()
-    real_time = loop.time
-    clock = SimpleNamespace(elapsed=0)
-    monkeypatch.setattr(loop, "time", lambda: real_time() + clock.elapsed)
-    monkeypatch.setattr("keystone.worker.time", SimpleNamespace(monotonic=loop.time, time=time.time))
-    return clock
-
-
 async def test_on_demand_admission_logs_timeout(worker, caplog):
     with caplog.at_level(logging.INFO, logger="keystone.worker"):
         await worker.submit(on_demand_request())
@@ -1890,6 +1881,32 @@ async def test_caption_burst_shares_one_vision_slot(worker, worker_clock, retain
     assert (worker.completed, worker.failed) == (len(expected), 2 - len(expected))
     if not retain:
         assert "TimeoutError" in worker.caption_last_error
+
+
+async def test_slow_snapshot_outlives_caption_deadline(worker, worker_clock, mqtt_client):
+    worker.config.vision.process_past_deadline = False
+    worker.config.notifier.mqtt_host = "192.0.2.30"
+    worker.config.notifier.mqtt_snapshot = True
+    worker.notifier = EventNotifier(worker.config.notifier)
+    sent = []
+
+    async def publish(topic, payload, **kwargs):
+        if topic.endswith("/snapshot"):
+            worker_clock.elapsed = 121
+            await asyncio.sleep(0.01)
+        sent.append(topic)
+
+    mqtt_client.publish.side_effect = publish
+    await worker.submit(caption_request("late"))
+    worker_clock.elapsed = 115
+    async with running(worker):
+        # The mock advances the same clock used by this guard by six seconds.
+        await asyncio.wait_for(worker._queue.join(), 8)
+
+    worker._post_ram_callback.assert_awaited_once()
+    assert sent == ["keystone/events/cam-late", "keystone/events/cam-late/snapshot"]
+    assert (worker.completed, worker.failed, worker.caption_consecutive_failed) == (1, 0, 0)
+    assert worker.caption_last_success_at is not None
 
 
 @pytest.mark.parametrize("ram_type", ["videoWithRecognition", "image"])

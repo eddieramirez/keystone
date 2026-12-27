@@ -44,7 +44,7 @@ from keystone.stt import (
     mel_filters,
     parse_openai_segments,
 )
-from keystone.worker import WorkerService, _QueuedJob
+from keystone.worker import WorkerService
 
 FFMPEG = shutil.which("ffmpeg")
 needs_ffmpeg = pytest.mark.skipif(FFMPEG is None, reason="ffmpeg is required")
@@ -1348,14 +1348,12 @@ def speech_job(tmp_path, monkeypatch):
     worker._post_json_callback = AsyncMock()
     worker.notifier._send_webhook = AsyncMock()
     monkeypatch.setattr("keystone.worker.extract_audio", AsyncMock(return_value=np.zeros(16_000)))
-    body = _MockProtectMedia(b"").stt_body()
-    job = _QueuedJob(0, 0, "speechToText", body, body["resUrl"], 0, 0)
-    return worker, job
+    return worker, _MockProtectMedia(b"").stt_body()
 
 
 @pytest.mark.parametrize("broker_error", [False, True])
 async def test_mqtt_transcript_after_protect_and_activity(speech_job, mqtt_client, broker_error, caplog):
-    worker, job = speech_job
+    worker, body = speech_job
     transcript = "Hello " + "a" * 494
     at_publish = []
 
@@ -1365,8 +1363,9 @@ async def test_mqtt_transcript_after_protect_and_activity(speech_job, mqtt_clien
             raise OSError("broker unavailable")
 
     mqtt_client.publish.side_effect = publish
-    await worker._run_speech_to_text(job)
+    await _run_one_job(worker, body)
 
+    assert (worker.completed, worker.failed) == (1, 0)
     assert at_publish == [(1, transcript)]
     mqtt_client.publish.assert_awaited_once()
     topic, payload = mqtt_client.publish.await_args.args
@@ -1386,8 +1385,8 @@ async def test_mqtt_transcript_after_protect_and_activity(speech_job, mqtt_clien
 
 
 @pytest.mark.parametrize("reason", ["disabled", "no_broker", "empty", "excluded", "failure"])
-async def test_mqtt_transcript_skips_ineligible_jobs(speech_job, mqtt_client, reason):
-    worker, job = speech_job
+async def test_mqtt_transcript_skips_ineligible_jobs(speech_job, mqtt_client, reason, caplog):
+    worker, body = speech_job
     if reason == "disabled":
         worker.config.notifier.mqtt_transcript = False
         worker.config.notifier.mqtt_snapshot = True
@@ -1400,14 +1399,89 @@ async def test_mqtt_transcript_skips_ineligible_jobs(speech_job, mqtt_client, re
     elif reason == "failure":
         worker.stt.exc = RuntimeError("transcription failed")
 
+    await _run_one_job(worker, body)
     if reason == "failure":
-        with pytest.raises(RuntimeError, match="posted empty transcript"):
-            await worker._run_speech_to_text(job)
-    else:
-        await worker._run_speech_to_text(job)
+        assert worker.failed == worker.stt_failed == 1
+        assert "posted empty transcript" in caplog.text
     worker._post_json_callback.assert_awaited_once()
     mqtt_client.publish.assert_not_awaited()
     worker.notifier._send_webhook.assert_not_awaited()
+
+
+@pytest.mark.parametrize("outcome", ["delivered", "timeout", "shutdown"])
+async def test_slow_transcript_after_success(speech_job, mqtt_client, worker_clock, outcome, caplog):
+    worker, body = speech_job
+    started = asyncio.Event()
+    release = asyncio.Event()
+    finished = asyncio.Event()
+
+    async def publish(*args, **kwargs):
+        started.set()
+        try:
+            await release.wait()
+        finally:
+            finished.set()
+
+    mqtt_client.publish.side_effect = publish
+    await worker.submit({"command": "speechToText", "payload": body})
+    worker_clock.elapsed = 115
+    await worker.start()
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        worker._post_json_callback.assert_awaited_once()
+        assert len(worker.recent_activity) == 1
+        assert worker.completed == worker.stt_completed == 1
+        worker_clock.elapsed = 121
+        await asyncio.sleep(0.01)
+        assert not finished.is_set()
+        if outcome == "delivered":
+            release.set()
+        elif outcome == "timeout":
+            worker_clock.elapsed = 146
+        if outcome != "shutdown":
+            await asyncio.wait_for(worker._queue.join(), 2)
+    finally:
+        await asyncio.wait_for(worker.stop(), 2)
+
+    assert finished.is_set()
+    await asyncio.wait_for(worker._queue.join(), 1)
+    mqtt_client.publish.assert_awaited_once()
+    assert worker.active == worker.failed == worker.stt_failed == 0
+    assert worker.completed == worker.stt_completed == 1
+    assert ("Notification for speechToText failed: TimeoutError" in caplog.text) == (outcome == "timeout")
+
+
+@pytest.mark.parametrize("stage", ["_fetch_media", "record_activity"])
+async def test_speech_processing_timeout_before_notification(speech_job, mqtt_client, worker_clock, stage, caplog):
+    worker, body = speech_job
+
+    async def stall(*args, **kwargs):
+        worker_clock.elapsed = 121
+        await asyncio.sleep(0.01)
+
+    setattr(worker, stage, stall)
+    await worker.submit({"command": "speechToText", "payload": body})
+    worker_clock.elapsed = 115
+    await worker.start()
+    try:
+        await asyncio.wait_for(worker._queue.join(), 8)
+    finally:
+        await worker.stop()
+    assert "TimeoutError" in caplog.text
+    assert worker._post_json_callback.await_count == (1 if stage == "record_activity" else 0)
+    assert worker.failed == worker.stt_failed == 1
+    assert worker.completed == worker.stt_completed == worker.stt_segments == 0
+    mqtt_client.publish.assert_not_awaited()
+
+
+async def test_numeric_mqtt_prefix_is_a_delivery_error(speech_job, mqtt_client, caplog):
+    worker, body = speech_job
+    worker.config.notifier.mqtt_topic_prefix = 42
+    await _run_one_job(worker, body)
+    assert worker.completed == worker.stt_completed == 1
+    assert worker.failed == worker.stt_failed == 0
+    assert "MQTT notification failed" in caplog.text
+    mqtt_client.publish.assert_not_awaited()
 
 
 @needs_ffmpeg
